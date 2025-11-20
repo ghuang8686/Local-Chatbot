@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<body>
+  <h2>Local Chatbot (Groq API)</h2>
+  <input id="msg" placeholder="Say something" />
+  <button onclick="send()">Send</button>
+
+  <p id="response"></p>
+
+  <script>
+    async function send() {
+      const message = document.getElementById("msg").value;
+      let res = await fetch("/chat", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ message })
+      });
+      let data = await res.json();
+      document.getElementById("response").innerText = data.reply;
+    }
+  </script>
+</body>
+</html>

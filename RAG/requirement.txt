@@ -1,0 +1,3 @@
+faiss-cpu
+pypdf
+sentence-transformers
