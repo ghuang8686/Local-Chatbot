@@ -1,0 +1,1071 @@
+﻿Loyalty Customer Insights: SQL Query collections
+BCI Team is sharing the up-to-date practices of sql code based on topics/projects.  
+
+SQL query for different initiatives
+• Locate digital registered customers with active PCID 
+-- START QUERY 
+WITH dates as 
+(
+  SELECT 
+    CAST('2022-03-18' AS DATE) AS start, #change dates 
+    CAST('2022-03-20' AS DATE) AS fin
+),
+
+# find out digital registration date
+digitalRegistration AS (
+SELECT 
+  MAX(Wallet_ID) AS Wallet_ID,
+  Identity_ID,
+  MIN(CASE WHEN event_atomic_operation_type = 'CREATE' THEN business_effective_date END) AS Digital_Registration_Date,   
+FROM `ds-bi-analytics-prod.DIH_CORE.ee_identity` 
+  WHERE business_effective_date <= (SELECT fin FROM dates)
+  AND identity_type = 'PCID'
+  AND identity_status = 'ACTIVE'
+GROUP BY 2
+),
+# just query wallet_id
+digital_wallet_id as (
+
+   SELECT
+      DISTINCT b.WALLET_ID
+
+    FROM `ds-bi-analytics-prod.DIH_WORK.ee_identity_latst` AS a
+
+    INNER JOIN `ds-bi-analytics-prod.DIH_WORK.ee_wallet_consumer_latst` AS b
+
+      ON a.wallet_id = b.wallet_id
+
+    WHERE
+
+      a.identity_type = 'PCID' AND
+
+      a.identity_status = 'ACTIVE' AND
+
+      b.consumer_wallet_status = 'ACTIVE' AND
+
+      b.consumer_wallet_state in ('EARNBURN', 'EARNONLY') AND
+
+      a.business_effective_date <= (SELECT fin FROM dates) AND
+      a.business_effective_date >= (SELECT start FROM dates)
+      -- group by 1
+
+)
+
+• Identify Customer Home Stores 
+-- START QUERY 
+homeStore AS (
+select a.wallet_id AS Wallet_ID
+      , m2.grocery_home_store AS Grocery_Home_Store_Number
+      ,Grocery_Home_Division
+      , Grocery_Home_Banner
+      , Grocery_Home_Province
+      ,rgn_nm
+from (
+select m.*, row_number() over (partition by wallet_id order by business_effective_date desc) as rn,
+  CASE 
+    WHEN c.ban_nm IN ('Valu-Mart','Atlantic Superstore','Loblaw','Zehrs','Dominion','Atl Your Ind Grocer','Provigo','Your Ind Grocer') THEN 'Market'
+    WHEN c.ban_nm IN ('Superstore','Nofrills','Maxi','Extra Foods','') THEN 'Discount'
+    WHEN c.ban_nm = 'Fortinos' THEN 'Fortinos'
+    WHEN c.ban_nm = 'Retail RCWC' THEN 'Retail RCWC'
+  END AS Grocery_Home_Division,
+  c.ban_nm AS Grocery_Home_Banner,
+  c.site_addr_prov AS Grocery_Home_Province,
+  c.rgn_nm
+from `ds-bi-analytics-prod.DIH_CORE.ee_wallet_household` as m
+inner join `ds-bi-analytics-prod.DIH_CORE.cnsld_site_hier` as c
+on m.grocery_home_store = c.str_site_num
+where business_effective_date <= (SELECT fin FROM dates)) m2
+inner join `ds-bi-analytics-prod.DIH_CORE.ee_wallet_consumer` as a
+on m2.wallet_id  = a.relationships_child
+where a.business_effective_date <= (SELECT fin FROM dates)
+and m2.rn = 1
+-- group by 1,2,3,4,5,6
+), 
+• Identify PCF Customers SOW  
+-- START QUERY 
+pcf_cust as
+(
+SELECT distinct 
+      corp_pd_num
+      ,wallet_id
+      ,case when mrchnt_nm in ('SAFEWAY','SOBEYS') then 'SOBEYS'
+        else mrchnt_nm end as mrchnt_nm
+      ,sum(trans_amt)as comp_sales 
+from
+(select * from `ds-bi-analytics-prod.DIH_CORE.cnsld_pcf_spend_comp` a
+where (a.trans_dt between'2022-01-01' and '2022-04-30') )a
+inner join `ds-bi-analytics-prod.DIH_WORK.ee_identity_latst` b
+on a.pcf_cust_id = b.pcf_primary_cif_id_for_auth_wallet
+inner join `ds-bi-analytics-prod.DIH_CORE.lcl_cal_dt` c on a.trans_dt = c.cal_dt
+where a.mrchnt_nm in ('COSTCO','FOOD BASICS','FRESHCO','METRO','SAFEWAY','SOBEYS','WALMART')
+and mrchnt_cat_desc <>'GAS'
+group by 1,2,3
+),
+• Customer Sales
+-- START QUERY 
+---Total Customer shopped----
+create multiset volatile table txn_uni_all , no log, no fallback as 
+(    
+select j.pos_trans_id,
+sum(nvl(bskt_earn_pnt_qty,0)+nvl(bskt_rnfd_pnt_qty,0))as pnt_earn,
+sum(nvl(bskt_rdm_pnt_qty,0))as pnt_redeem,max(k.cons_wallt_id) as cons_wallt_id
+from rldmprod_v.cnsld_lylty_bskt_sum j
+inner join rldmprod_v.cnsld_ee_lgcy_ident_wallt_xref k
+on j.ee_identity_id = k.ee_gbl_idnt_id
+inner join
+(select * from rldmprod_v.cnsld_site_hier where site_div_nm in('Market','Discount','Fortinos','SHOPPERS') 
+ AND (co_id = 1 OR CO_ID = 2))c 
+on j.co_id = c.co_id 
+and j.str_site_num = c.str_site_num
+where (j.trans_dt between '2021-02-14' and '2022-02-12' ) --Last 52 Weeks----
+and j.co_id in('1','2') 
+and coalesce(j.ee_bskt_trans_id,'') not like '%RX%'
+and sdm_rgn_id not in ('HHCN')
+/*and ban_nm <>'Gas Bar'*/
+group by 1) with data primary index(pos_trans_id, cons_wallt_id) on commit preserve rows; 
+
+
+----Link to Customer---
+create  multiset volatile table cust_uni_all_grocery,  no fallback as 
+(
+select a.cons_wallt_id,'Grocery'as division,
+sum(pnt_redeem)as pnt_redeem,
+sum(pnt_earn)as pnt_earn,
+sum(b.sales) as  Sales
+from  txn_uni_all a
+inner join 
+	(select pos_trans_id,sum(sl_amt)as sales from rldmprod_v.cnsld_pos_trans_item b
+	where b.trans_ty_cd in ('1001','1901','9101') 
+	and b.lcl_sl_item_ty_cd not in ('2004','2005') 
+	and b.co_id = 1 
+	and (b.trans_dt BETWEEN  '2021-02-14' and '2022-02-12' ) ---change date----
+	and substr(b.lcl_artcl_grp_cd,1,3) 
+		in ('M02', 'M03', 'M04','M05','M06','M07','M08','M09','M10','M11', 'M12','M13', 'M14','M15')
+	group by 1)b
+on a.pos_trans_id = b.pos_trans_id
+group by 1,2
+)with data   PRIMARY INDEX (cons_wallt_id) on commit preserve rows ;
+
+
+create  multiset volatile table cust_uni_all_sdm,  no fallback as 
+(
+select a.cons_wallt_id, 
+'SDM'as division,
+sum(pnt_redeem)as pnt_redeem,
+sum(pnt_earn)as pnt_earn,
+sum(b.sales) as  Sales
+from  txn_uni_all a
+inner join 
+	(select pos_trans_id,  sum(sl_amt)as sales from rldmprod_v.cnsld_pos_trans_item b
+	inner join sdm_prod_hier d 
+	on b.scan_cd = cast(d.sdm_sku_num as bigint)
+	where  b.co_id = 2 
+	and (b.trans_dt BETWEEN  '2021-02-14' and '2022-02-12' ) ---change date----
+	and (coalesce (D.SDM_DEPT_CD,'') in ('BE','CF','FO','HH','PA','AC','CC','FR','FA', 'HC','JL','LG','TR','AV','DS','HB','ST','MD','PD','SS','SD','GM'))
+ 	and d.sdm_cat_cd not in ('281','305')
+ 	group by 1) b
+on a.pos_trans_id = b.pos_trans_id
+group by 1,2
+)with data   PRIMARY INDEX (cons_wallt_id) on commit preserve rows ;
+
+
+----Combine Grocery and SDM customers--
+create multiset volatile table cust_uni_all, no fallback, no log as(
+select cons_Wallt_id, sum(pnt_earn)pnt_earn, sum(pnt_redeem)pnt_redeem, sum(sales)sales from	
+	(select cons_Wallt_id, sum(pnt_earn)pnt_earn, sum(pnt_redeem)pnt_redeem, sum(sales)sales from cusT_uni_all_grocery
+	group by 1
+	union
+	select cons_Wallt_id, sum(pnt_earn)pnt_earn, sum(pnt_redeem)pnt_redeem, sum(sales)sales from cust_uni_all_sdm
+	group by 1) a
+group by 1 )with data primary index (cons_wallt_id)on commit preserve rows;
+
+select count(distinct cons_Wallt_id) as cust, sum(sales) as sales from cust_uni_all
+
+• Customer Engagement Segmentation
+-- START QUERY 
+create multiset volatile table ad_wk, no fallback, no log as(
+    select ad_yr_num, ad_wk_num, vld_from_dt, vld_to_dt from rldmprod_v.ad_wk_cal 
+    where sl_org_num = '0004' and dist_chnnl_num = '16'
+    and ad_yr_num in ('2021', '2022')
+    group by 1,2,3,4)with data on commit preserve rows;
+    
+
+--digitally registered--	
+create multiset volatile table digital as
+(select cc.ee_wallt_id
+from rldmprod_v.ee_identity_latst bb
+inner join rldmprod_v.ee_wallet_consumer_latst cc
+on bb.ee_wallt_id = cc.ee_wallt_id
+where bb.idnt_ty_cd = 'PCID' and bb.idnt_st_cd = 'ACTIVE' and cc.cons_wallt_st_cd = 'ACTIVE' and cc.cons_wallt_state_cd in ('EARNBURN','EARNONLY')
+group by 1)
+with data primary index (ee_wallt_id) on commit preserve rows
+;
+
+
+create multiset volatile table L8_Loaded  as (select distinct x.consumer_wallet_id, 'Y' as Loaded_Offer, ad_wk_num
+from
+(select case when a.hse_hld_ind = 'N' then a.ee_wallt_id when a.hse_hld_ind = 'Y' then b.ee_wallt_id end as consumer_wallet_id, ad_wk_num
+from rldmprod_v.ee_account_offer a
+inner join ad_wk
+on bus_eff_dt between vld_from_dt and vld_to_dt
+left join rldmprod_v.ee_wallet_consumer_latst b
+on a.ee_wallt_id = b.ee_prnt_wallt_id
+where a.acct_ty_cd = 'ECOUPON' and a.acct_clnt_ty_cd = 'OFFER' and a.acct_state_cd = 'LOADED' and a.acct_st_cd = 'ACTIVE' 
+and cast(a.strt_tms as date) between '2021-12-16' and '2022-02-09'
+group by 1,2) x)
+WITH DATA ON COMMIT PRESERVE ROWS;
+
+
+
+create multiset volatile table L8_Total  as (select distinct x.consumer_wallet_id, 'Y' as Received_Offer, ad_wk_num
+from
+(select case when a.hse_hld_ind = 'N' then a.ee_wallt_id when a.hse_hld_ind = 'Y' then b.ee_wallt_id end as consumer_wallet_id, ad_wk_num
+from rldmprod_v.ee_account_offer a
+inner join ad_wk
+on bus_eff_dt between vld_from_dt and vld_to_dt
+left join rldmprod_v.ee_wallet_consumer_latst b
+on a.ee_wallt_id = b.ee_prnt_wallt_id
+where a.acct_ty_cd = 'ECOUPON' and a.acct_clnt_ty_cd = 'OFFER' and a.acct_st_cd = 'ACTIVE' 
+and cast(a.strt_tms as date) between '2021-12-16' and '2022-02-09'
+group by 1,2) x)
+WITH DATA ON COMMIT PRESERVE ROWS;
+
+
+create multiset volatile table L8_1  as (select distinct consumer_wallet_id, count(Loaded_Offer) as L8W_loaded from L8_Loaded 
+group by 1)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+create multiset volatile table L8_2  as (select distinct consumer_wallet_id, count(Received_Offer) as L8W_received from L8_Total 
+group by 1)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+create multiset volatile table L8_3  as (select distinct a.consumer_wallet_id, L8W_loaded, L8W_received from L8_2 as a 
+left join L8_1 as b
+on a.consumer_wallet_id = b.consumer_wallet_id
+group by 1,2,3)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+create multiset volatile table L4_1  as (select distinct consumer_wallet_id, count(Loaded_Offer) as L4W_loaded from L8_Loaded 
+where ad_wk_num between '3' and '6'
+group by 1)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+create multiset volatile table L4_2  as (select distinct consumer_wallet_id, count(Received_Offer) as L4W_received from L8_Total 
+where ad_wk_num between '3' and '6'
+group by 1)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+create multiset volatile table L4_3  as (select distinct a.consumer_wallet_id, L4W_loaded, L4W_received from L4_2 as a 
+left join L4_1 as b
+on a.consumer_wallet_id = b.consumer_wallet_id
+group by 1,2,3)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+
+
+
+create multiset volatile table L5to8_1  as (select distinct consumer_wallet_id, count(Loaded_Offer) as L5to8W_loaded from L8_Loaded 
+where ad_wk_num in ('51','52','1','2')
+group by 1)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+create multiset volatile table L5to8_2  as (select distinct consumer_wallet_id, count(Received_Offer) as L5to8W_received from L8_Total 
+where ad_wk_num in ('51','52','1','2')
+group by 1)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+create multiset volatile table L5to8_3  as (select distinct a.consumer_wallet_id, L5to8W_loaded, L5to8W_received from L5to8_2 as a 
+left join L5to8_1 as b
+on a.consumer_wallet_id = b.consumer_wallet_id
+group by 1,2,3)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+
+create multiset volatile table Fully_Engaged as (select distinct consumer_wallet_id, 'Fully_Engaged' as Segment from L4_3 as a
+inner join digital as b
+on a.consumer_wallet_id = b.ee_wallt_id
+where L4W_loaded >= '3'
+group by 1,2)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+create multiset volatile table Mostly_Engaged AS(select distinct consumer_wallet_id, 'Mostly_Engaged' as Segment from L4_3 as a
+inner join digital as b
+on a.consumer_wallet_id = b.ee_wallt_id
+where L4W_loaded='2'
+group by 1,2)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+create multiset volatile table Partially_Engaged AS(select distinct consumer_wallet_id, 'Partially_Engaged' as Segment  from L4_3 as a
+inner join digital as b
+on a.consumer_wallet_id = b.ee_wallt_id
+where L4W_loaded='1'
+group by 1,2)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+create multiset volatile table Declining_Engaged  as (select distinct a.consumer_wallet_id, 'Declining_Engaged' as Segment  from L4_3 as a
+inner join digital as b
+on a.consumer_wallet_id = b.ee_wallt_id
+inner join L5to8_3 as c
+on a.consumer_wallet_id = c.consumer_wallet_id
+where L4W_loaded is null
+and L5to8W_loaded >='1'
+group by 1,2)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+
+create multiset volatile table Dormant  as (select distinct consumer_wallet_id, 'Dormant' as Segment  from L8_3 as a
+inner join digital as b
+on a.consumer_wallet_id = b.ee_wallt_id
+where L8W_loaded is null
+group by 1,2)
+with data primary index (consumer_wallet_id) on commit preserve rows;
+
+
+--select count(distinct consumer_wallet_id) from Fully_Engaged
+--select count(distinct consumer_wallet_id) from Mostly_Engaged
+--select count(distinct consumer_wallet_id) from Partially_Engaged
+--select count(distinct consumer_wallet_id) from Dormant
+--select count(distinct consumer_wallet_id) from Declining_Engaged
+
+select top 10 * from Fully_Engaged
+select top 10 * from Mostly_Engaged
+select top 10 * from Partially_Engaged
+select top 10 *  from Declining_Engaged
+select top 10 *  from Dormant
+
+•  Email Engagement 
+-- START QUERY 
+select DISTINCT
+
+emailname,
+
+event.alias,
+
+COUNT(distinct digital_wallet_ID) total_customer
+
+from `ld-marketing-intelligence.dbt_customer_email_journey.mod_customer_email_journey_tbl` email, UNNEST (event) as event
+
+WHERE LOB = 'PCO'
+
+AND emailname like '%thursday%'
+
+AND click_flag = 1
+
+AND email_sent_date = '2022-03-24'
+
+AND event.alias IS NOT NULL
+
+GROUP BY 1,2
+
+ORDER BY 3 DESC
+
+___
+
+select * from `ld-marketing-intelligence.dbt_customer_email_journey.mod_customer_email_journey_tbl`
+where digital_wallet_ID = '1125247052'
+and email_sent_date > '2022-03-01'
+and LOB = 'PCO' AND emailname like '%PCO-Dormant%'
+order by email_sent_date 
+• Initial Onboarding Process
+-- START QUERY 
+---ofer sets
+drop table offer_name
+create multiset volatile table offer_name as
+(
+select distinct campaign_name,campaign_id,case when set_clean = 1 then set_num else 'All' end as set_num
+from 
+(
+select distinct a.campaign_name, a.campaign_id,set_num,set_clean
+from (
+select distinct campaign_name, campaign_id,count(distinct set_num) set_clean
+from dleci_sa.sy_initial_offer 
+where campaign_id not in ('108436771')
+group by 1,2) a
+inner join dleci_sa.sy_initial_offer b
+on a.campaign_id = b.campaign_id
+) a
+) with data primary index ( campaign_id) on commit preserve rows;
+select * from offer_name
+----
+insert into offer_name
+select '2022 Load Offer and Shop Continuity Test - Onboarding' as campaign_name,'108436771' as campaign_id,'All' as set_num
+----digital
+drop table digital_23
+create multiset volatile table digital_23 as---add LY
+(select cc.ee_wallt_id
+from (select *
+        from rldmprod_v.ee_identity_latst
+        where cast(bus_eff_tms as date) between '2022-06-02' and '2022-06-08' )bb --wk 16
+inner join (select *
+            from rldmprod_v.ee_wallet_consumer_latst 
+            where cast(bus_eff_tms as date) between '2022-06-02' and '2022-06-08') cc -- wk 16
+on bb.ee_wallt_id = cc.ee_wallt_id
+where bb.idnt_ty_cd = 'PCID' and 
+bb.idnt_st_cd = 'ACTIVE' and 
+cc.cons_wallt_st_cd = 'ACTIVE' and 
+cc.cons_wallt_state_cd in ('EARNBURN','EARNONLY')
+GROUP BY 1
+)
+with data primary index (ee_wallt_id) on commit preserve rows;
+select count(distinct ee_wallt_id) from initial_offer_22
+---household
+drop table household_23
+create multiset volatile table household_23 as   -----add LY
+(select distinct hse_hld_wallt_id,cons_wallt_id
+from rldmprod_v.cnsld_ee_lgcy_ident_wallt_xref a
+inner join digital_23 b ---CHANGE FOR LY
+on a.cons_wallt_id = b.ee_wallt_id
+) with data primary index ( hse_hld_wallt_id,cons_wallt_id) on commit preserve rows;
+----shops
+drop table pco_cust_16
+create multiset volatile table pco_cust_18 , no log, no fallback as 
+(    
+select j.pos_trans_id, max(k.cons_wallt_id) as cons_wallt_id
+from rldmprod_v.cnsld_lylty_bskt_sum j
+inner join rldmprod_v.cnsld_ee_lgcy_ident_wallt_xref k
+on j.ee_identity_id = k.ee_gbl_idnt_id
+inner join cnsld_site_hier a
+on j.str_site_num = a.str_site_num
+and j.co_id = a.co_id
+where j.trans_dt between '2022-04-14' and '2022-04-20'
+--where j.trans_dt between '2022-02-17' and '2022-02-23'
+and coalesce(j.ee_bskt_trans_id,'') not like '%RX%'
+group by 1
+) with data primary index(pos_trans_id, cons_wallt_id) on commit preserve rows; 
+----cont timeframe pco cust
+drop table pco_cust_all_17
+create multiset volatile table pco_cust_all_23 , no log, no fallback as 
+(    
+select j.pos_trans_id, max(k.cons_wallt_id) as cons_wallt_id
+from rldmprod_v.cnsld_lylty_bskt_sum j
+inner join rldmprod_v.cnsld_ee_lgcy_ident_wallt_xref k
+on j.ee_identity_id = k.ee_gbl_idnt_id
+inner join cnsld_site_hier a
+on j.str_site_num = a.str_site_num
+and j.co_id = a.co_id
+--where j.trans_dt between '2022-02-03' and '2022-02-09'
+where j.trans_dt between '2022-06-02' and '2022-06-22'
+and coalesce(j.ee_bskt_trans_id,'') not like '%RX%'
+group by 1
+) with data primary index(pos_trans_id, cons_wallt_id) on commit preserve rows; 
+---initial offer
+drop table initial_offer_23
+create multiset volatile table initial_offer_23 as
+(select distinct ee_wallt_id,ee_cmpgn_id,campaign_name,set_num,acct_st_cd,acct_state_cd,bus_eff_dt,cast(strt_tms as date)start_time,cast(end_tms as date)end_time
+    from ee_account_offer a
+    inner join (select * from offer_name where campaign_id not in ('101582342')) b
+    on a.ee_cmpgn_id = b.campaign_id
+    inner join household_23 c ---change********
+    on a.ee_wallt_id = c.hse_hld_wallt_id
+--where end_time in ('2022-04-27','2022-05-04','2022-05-11')
+where start_time between '2022-06-01' and '2022-06-07'
+and acct_st_cd = 'ACTIVE'
+) with data primary index ( ee_wallt_id, ee_cmpgn_id) on commit preserve rows;
+
+----cont customer
+drop table cont_wk_23
+create multiset volatile table cont_wk_23 as
+(select * from initial_offer_23
+where ee_cmpgn_id in ('108436771','108437696','108439592','108738699')
+) with data primary index ( ee_wallt_id, ee_cmpgn_id) on commit preserve rows;
+select * from EE_OFFER_TEMPLATE_LATST where ee_cmpgn_id = '100002963'
+
+----bench customer
+drop table bench_wk_23_1
+create multiset volatile table bench_wk_23_1 as
+(select * from initial_offer_23
+where ee_cmpgn_id in ('100002963')
+--where ee_cmpgn_id in ('108135611')
+) with data primary index ( ee_wallt_id, ee_cmpgn_id) on commit preserve rows;
+select count(distinct ee_wallt_id) from bench_wk_22_1
+---1 set
+create multiset volatile table initial_offer_bench as
+(select distinct a.ee_wallt_id,a.ee_cmpgn_id,b.campaign_name,b.set_num,a.acct_st_cd,a.acct_state_cd,a.bus_eff_dt,cast(a.strt_tms as date)start_time,cast(a.end_tms as date)end_time
+    from ee_account_offer a
+    inner join (select * from offer_name where campaign_id not in ('101582342')) b
+    on a.ee_cmpgn_id = b.campaign_id
+    inner join bench_wk_18 c ---change********
+    on a.ee_wallt_id = c.ee_wallt_id
+where start_time between '2022-04-27' and '2022-05-18'
+and a.acct_st_cd = 'ACTIVE'
+) with data primary index ( ee_wallt_id, ee_cmpgn_id) on commit preserve rows;
+create multiset volatile table bench_1wk as (
+select distinct set_num, ee_wallt_id
+from (
+select distinct ee_wallT_id, count(distinct set_num)set_num from initial_offer_bench where set_num not in ('All') group by 1
+) a 
+where set_num = '1'
+) with data primary index (ee_wallt_id) on commit preserve rows;
+
+select top 100 * from bench_1wk
+select distinct set_num,bus_eff_Dt from initial_offer_bench where ee_wallt_id in (select distinct ee_Wallt_id from bench_1wk)
+----pco transactions
+drop table pco_cust
+create multiset volatile table pco_cust, no log, no fallback as
+(
+select trans_dt,j.pos_trans_id,j.co_id, max(k.cons_wallt_id) as cons_wallt_id
+from rldmprod_v.cnsld_lylty_bskt_sum j
+inner join rldmprod_v.cnsld_ee_lgcy_ident_wallt_xref k
+on j.ee_identity_id = k.ee_gbl_idnt_id
+inner join cnsld_site_hier a
+on j.str_site_num = a.str_site_num
+inner join cal_Dt dt
+on j.trans_dt = dt.cal_Dt
+and j.co_id = a.co_id
+where j.trans_dt between '2018-12-03' and '2022-05-04' --new
+and coalesce(j.ee_bskt_trans_id,'') not like '%RX%'
+--and j.co_id = '1'
+group by 1,2,3
+) with data primary index(pos_trans_id, cons_wallt_id) on commit preserve rows;
+------customer transaction
+drop table customer_transaction
+create multiset volatile table customer_transaction_17 as
+(select distinct ee_Wallt_id,case when min(trans_dt) < '2022-04-21' then 'Existing'
+when min(trans_dt) >= '2022-04-21' then 'Net New' else 'other' end as new_cust
+from digital_17 a
+left join pco_cust b
+on b.cons_wallt_id = a.ee_wallt_id
+group by 1
+)with data primary index ( ee_wallt_id) on commit preserve rows;
+select distinct new_cust,count(distinct ee_wallt_id) from customer_transaction_16 a
+inner join (select * from household_16 where hse_hld_wallt_id in (select distinct ee_Wallt_id from cont_wk_16)) b
+on a.ee_wallt_id = b.cons_Wallt_id
+group by 1
+---LOADS
+drop table loaded_pco_17
+create volatile table Loaded_PCO as (
+select distinct bus_eff_dt,x.consumer_wallet_id, 'Y' as Loaded_Offer
+from
+    (select distinct bus_eff_dt,case when a.hse_hld_ind = 'N' then a.ee_wallt_id when a.hse_hld_ind = 'Y' then b.ee_wallt_id end as consumer_wallet_id
+    from rldmprod_v.ee_account_offer a
+    left join rldmprod_v.ee_wallet_consumer_latst b
+    on a.ee_wallt_id = b.ee_prnt_wallt_id
+    where a.acct_ty_cd = 'ECOUPON' and a.acct_clnt_ty_cd = 'OFFER' and a.acct_state_cd = 'LOADED' and a.acct_st_cd = 'ACTIVE' 
+    and bus_eff_dt between '2022-06-02' and '2022-06-22'
+    and cast(a.strt_tms as date) between '2022-06-02' and '2022-06-21'
+and ee_cmpgn_id not in ('104944667', '103190025', '105879058', '106104936', '105824144','105918525','104406418')
+    group by 1,2) x)
+WITH DATA ON COMMIT PRESERVE ROWS;
+---EARN
+/*drop table earned_offer_wk16
+create multiset volatile table earned_offer_wk16 as --****CHANGE**
+(
+select distinct trans_dt, ee_cons_wallt_id,ee_cmpgn_id,campaign_name,bskt_offr_pnt_qty,bskt_offr_trgr_ct,co_id,a.pos_trans_id
+from RLDMPROD_V.CNSLD_LYLTY_BSKT_offr_sum a
+inner join 
+(select * from pco_cust_16 /*CHANGE*/ where cons_wallt_id in (select distinct cons_wallt_id from household_16 /*CHANGE*/ where hse_hld_wallt_id in (select distinct ee_wallt_id from initial_offer_16))) b ---CHANGE***
+on a.ee_cons_wallt_id = b.cons_wallT_id
+inner join dleci_sa.sy_initial_offer c
+on a.ee_cmpgn_id = c.campaign_id
+--and trans_dt between '2022-02-03' and '2022-02-09'
+and trans_dt between '2022-04-14' and '2022-04-20'
+--where c.campaign_id not in ('108436771','108437696','108439592')
+) with data primary index ( pos_trans_id) on commit preserve rows;
+*/
+select * from dleci_sa.sy_initial_offer
+---CONT EARN
+---EARN
+drop table earned_offer_wk23_CONT
+create multiset volatile table earned_offer_wk23_CONT as --****CHANGE**
+(
+select distinct trans_dt, ee_cons_wallt_id,ee_cmpgn_id,campaign_name,bskt_offr_pnt_qty,bskt_offr_trgr_ct,co_id,a.pos_trans_id
+from RLDMPROD_V.CNSLD_LYLTY_BSKT_offr_sum a
+inner join 
+(select * from pco_cust_all_23 /*CHANGE*/ 
+where cons_wallt_id in (select distinct cons_wallt_id from household_23 /*CHANGE*/ where hse_hld_wallt_id in (select distinct ee_wallt_id from cont_wk_23))) b ---CHANGE***
+on a.ee_cons_wallt_id = b.cons_wallT_id
+inner join dleci_sa.sy_initial_offer c
+on a.ee_cmpgn_id = c.campaign_id
+and trans_dt between '2022-06-02' and '2022-06-22'
+) with data primary index ( pos_trans_id) on commit preserve rows;
+---EARN ALL bench
+drop table earned_offer_all_23
+create multiset volatile table earned_offer_all_23 as --****CHANGE**
+(
+select distinct trans_dt, ee_cons_wallt_id,ee_cmpgn_id,campaign_name,bskt_offr_pnt_qty,bskt_offr_trgr_ct,co_id,a.pos_trans_id
+from RLDMPROD_V.CNSLD_LYLTY_BSKT_offr_sum a
+inner join 
+(select * from pco_cust_all_23 /*CHANGE*/ where cons_wallt_id in (select distinct cons_wallt_id from household_23 /*CHANGE*/ where hse_hld_wallt_id in (select distinct ee_wallt_id from bench_wk_23_1))) b ---CHANGE***
+on a.ee_cons_wallt_id = b.cons_wallT_id
+inner join dleci_sa.sy_initial_offer c
+on a.ee_cmpgn_id = c.campaign_id
+--and trans_dt between '2022-02-03' and '2022-02-09'
+and trans_dt between  '2022-06-02' and '2022-06-22'
+--where c.campaign_id not in ('108436771','108437696','108439592')
+) with data primary index ( pos_trans_id) on commit preserve rows;
+
+select top 100 * from earned_offer_all_16 
+select distinct campaign_name, count(distinct ee_cons_wallT_id) from earned_offer_all_17 where bskt_offr_pnt_qty > 0 group by 1
+---EARN ALL bench 1 wk
+drop table earned_offer_all_18_1
+create multiset volatile table earned_offer_all_18_2 as --****CHANGE**
+(
+select distinct trans_dt, ee_cons_wallt_id,ee_cmpgn_id,bskt_offr_pnt_qty,bskt_offr_trgr_ct,co_id,a.pos_trans_id
+from RLDMPROD_V.CNSLD_LYLTY_BSKT_offr_sum a
+inner join 
+(select * from pco_cust_all_18 /*CHANGE*/ where cons_wallt_id in (select distinct cons_wallt_id from household_18 /*CHANGE*/ where hse_hld_wallt_id in (select distinct ee_wallt_id from bench_1wk))) b ---CHANGE***
+on a.ee_cons_wallt_id = b.cons_wallT_id
+--and trans_dt between '2022-02-03' and '2022-02-09'
+and trans_dt between  '2022-04-28' and '2022-05-18'
+--where c.campaign_id not in ('108436771','108437696','108439592')
+) with data primary index ( pos_trans_id) on commit preserve rows;
+select distinct cmpgn_nm,count(distinct ee_cons_wallt_id) from (
+select distinct cmpgn_nm,ee_cons_Wallt_id, sum(bskt_offr_pnt_qty)pnts from earned_offer_16_1 group by 1,2 having pnts >0) a group by 1
+
+select count(distinct ee_cons_wallt_id) from (
+select distinct ee_cons_Wallt_id, sum(bskt_offr_pnt_qty)pnts from earned_offer_16_1 group by 1 having pnts >0) a
+---earn $10
+create multiset volatile table earn_type as
+(
+select distinct cons_wallt_id, sum(bskt_earn_pnt_qty)points,case when points >= 10000 then '$10+' else 'under 10'end as earn_amount
+from rldmprod_v.cnsld_lylty_bskt_sum a
+inner join (select * from pco_cust_all where cons_wallt_id in (select distinct cons_wallt_id from household_11 where hse_hld_wallt_id in (select distinct ee_wallt_id from initial_offer_11))) b
+on a.pos_trans_id = b.pos_trans_id
+where trans_dt between  '2022-03-10' and '2022-04-06'
+group by 1
+) with data primary index ( cons_wallt_id) on commit preserve rows;
+select top 10 * from initial_offer_16
+
+-----promo date
+create multiset volatile table promo_dt as(
+select distinct a.cal_dt,a.corp_wk_num,b.corp_wk_num as promo_wk
+from
+(select distinct cal_dt, (cal_dt + 3)promo_dt, corp_wk_num
+from cal_dt) a
+inner join cal_dt b
+on a.promo_dt = b.cal_dt
+)with data primary index ( cal_dt) on commit preserve rows;
+/***************************************************************OUTPUT****************************************************************/
+--all customer
+select count(distinct cons_wallt_id) from initial_offer_20 a
+        inner join household_20 b
+        on a.ee_wallt_id = b.hse_hld_wallt_id
+        
+--cont sent
+select count(distinct cons_wallt_id) from cont_wk_23 a
+        inner join household_23 b
+        on a.ee_wallt_id = b.hse_hld_wallt_id
+        
+--cont sent no null
+select count(distinct cons_wallt_id) from cont_wk_20 a
+        inner join household_20 b
+        on a.ee_wallt_id = b.hse_hld_wallt_id
+where cons_Wallt_id not in (select distinct ee_wallt_id from null_cust)
+--bench customer
+select count(distinct cons_wallt_id) from bench_wk_23_1 a
+        inner join household_23 b
+        on a.ee_wallt_id = b.hse_hld_wallt_id
+        
+--bench customer no null
+select count(distinct cons_wallt_id) from bench_wk_20 a
+        inner join household_20 b
+        on a.ee_wallt_id = b.hse_hld_wallt_id
+where cons_Wallt_id not in (select distinct ee_wallt_id from null_cust)
+
+--all earn first week
+select count(distinct ee_cons_wallt_id) 
+from (select distinct ee_cons_wallt_id,sum(bskt_offr_pnt_qty)pnts from earned_offer_wk16 group by 1 having pnts >0)a
+--cont earn - cumulative
+select count(distinct ee_cons_wallt_id) from 
+(select distinct ee_cons_wallt_id,sum(bskt_offr_pnt_qty)pnts from  earned_offer_wk23_CONT  group by 1 having pnts >0) a
+--cont earn - cumulative no null
+select count(distinct ee_cons_wallt_id) from 
+(select distinct ee_cons_wallt_id,sum(bskt_offr_pnt_qty)pnts from  earned_offer_wk20_CONT a
+where ee_cons_Wallt_id not in (select distinct ee_Wallt_id from null_cust) group by 1 having pnts >0) a
+select * from digital_all where ee_Wallt_id = '1168856433'
+--cont only earn
+select count(distinct ee_cons_wallt_id) from earned_offer_wk23_CONT where bskt_offr_pnt_qty > 0 and ee_cmpgn_id in ('108436771','108437696','108439592','108738699')    
+--cont only earn no null
+select count(distinct ee_cons_wallt_id) from earned_offer_wk20_CONT where bskt_offr_pnt_qty > 0 and ee_cmpgn_id in ('108436771','108437696','108439592','108738699') 
+and ee_cons_wallt_id not in (select distinct ee_wallt_id from null_cust)
+
+--bench earn - cumulative
+select count(distinct ee_cons_wallt_id) from 
+(select distinct ee_cons_wallt_id,sum(bskt_offr_pnt_qty)pnts from  earned_offer_all_23  group by 1 having pnts >0) a
+--bench earn - cumulative
+select count(distinct ee_cons_wallt_id) from 
+(select distinct ee_cons_wallt_id,sum(bskt_offr_pnt_qty)pnts from  earned_offer_all_20  
+where ee_cons_wallt_id not in (select distinct ee_Wallt_id from null_cust)group by 1 having pnts >0) a
+/***************************************************************LOADING***************************************************************
+ ***************************************************************************************************************************************/
+
+--cont customer
+select promo_wk,count(distinct consumer_wallet_id) wallets
+from loaded_pco a --change
+inner join (select distinct cons_wallt_id from household_23 a
+            inner join cont_wk_23 b
+            on a.hse_hld_wallt_id = b.ee_wallt_id) b
+on a.consumer_wallet_id = b.cons_Wallt_id
+inner join promo_dt c
+on a.bus_eff_dt = c.cal_dt
+group by 1 order by 1
+--cont customer no null
+select count(distinct consumer_wallet_id) wallets
+from loaded_pco_22 a --change
+inner join (select distinct cons_wallt_id from household_20 a
+            inner join cont_wk_20 b
+            on a.hse_hld_wallt_id = b.ee_wallt_id) b
+on a.consumer_wallet_id = b.cons_Wallt_id
+where consumer_Wallet_id not in (select distinct ee_Wallt_id from null_cust)
+--bench customer new
+select promo_wk,count(distinct cons_wallt_id) wallets
+from loaded_pco a --change
+inner join (select distinct cons_wallt_id from household_23 a
+            inner join bench_wk_23_1 b
+            on a.hse_hld_wallt_id = b.ee_wallt_id
+            ) b
+on a.consumer_wallet_id = b.cons_Wallt_id
+inner join promo_dt c
+on a.bus_eff_dt = c.cal_dt
+group by 1 order by 1
+--bench customer no null
+select count(distinct consumer_Wallet_id) wallets
+from loaded_pco_22 a --change
+inner join (select distinct cons_wallt_id from household_20 a
+            inner join bench_wk_20 b
+            on a.hse_hld_wallt_id = b.ee_wallt_id
+            ) b
+on a.consumer_wallet_id = b.cons_Wallt_id
+where consumer_wallet_id not in (select distinct ee_Wallt_id from null_cust) 
+---cont earned cumulative
+select promo_wk,count(distinct consumer_wallet_id) wallets
+from loaded_pco a --change
+inner join (select distinct ee_cons_wallt_id,sum(bskt_offr_pnt_qty)pnts from earned_offer_wk23_cont group by 1 having pnts > 0)b
+on a.consumer_wallet_id = b.ee_cons_Wallt_id
+inner join promo_dt c
+on a.bus_eff_dt = c.cal_dt
+group by 1 order by 1
+---cont earned cumulative no null
+select count(distinct consumer_wallet_id) wallets
+from loaded_pco_22 a --change
+inner join (select distinct ee_cons_wallt_id,sum(bskt_offr_pnt_qty)pnts from earned_offer_wk20_cont group by 1 having pnts > 0)b
+on a.consumer_wallet_id = b.ee_cons_Wallt_id
+where consumer_wallet_id not in (select distinct ee_wallt_id from null_cust)
+---continuity earned only cumulative
+select promo_wk,count(distinct consumer_wallet_id) wallets
+from loaded_pco a
+inner join (select distinct ee_cons_wallt_id,sum(bskt_offr_pnt_qty)pnts from earned_offer_wk23_cont where ee_cmpgn_id in ('108436771','108437696','108439592','108738699') group by 1 having pnts > 0) b
+on a.consumer_wallet_id = b.ee_cons_wallt_id
+inner join promo_dt c
+on a.bus_eff_dt = c.cal_dt
+group by 1 order by 1
+---continuity earned only cumulative null
+select count(distinct consumer_wallet_id) wallets
+from loaded_pco_21 a
+inner join (select distinct ee_cons_wallt_id,sum(bskt_offr_pnt_qty)pnts from earned_offer_wk20_cont where ee_cmpgn_id in ('108436771','108437696','108439592','108738699') group by 1 having pnts > 0) b
+on a.consumer_wallet_id = b.ee_cons_wallt_id
+where consumer_wallet_id not in (select distinct ee_wallt_id from null_cust)
+---earned cumulative bench
+select promo_wk,count(distinct consumer_wallet_id) wallets
+from loaded_pco a --change
+inner join (select distinct ee_cons_wallt_id,sum(bskt_offr_pnt_qty)pnts from earned_offer_all_23 group by 1 having pnts > 0)b
+on a.consumer_wallet_id = b.ee_cons_Wallt_id
+inner join promo_dt c
+on a.bus_eff_dt = c.cal_dt
+group by 1 order by 1
+---earned cumulative bench no null
+select count(distinct consumer_wallet_id) wallets
+from loaded_pco_22 a --change
+inner join (select distinct ee_cons_wallt_id,sum(bskt_offr_pnt_qty)pnts from earned_offer_all_20 group by 1 having pnts > 0)b
+on a.consumer_wallet_id = b.ee_cons_Wallt_id
+where consumer_wallet_id not in (select distinct ee_Wallt_id from null_cust)
+/***************************************************************Metrics***************************************************************
+ ***************************************************************************************************************************************/
+drop table earned_offer_cont
+create multiset volatile table earned_offer_cont as --****CHANGE**
+(
+select distinct trans_dt, ee_cons_wallt_id,ee_cmpgn_id,campaign_name,bskt_offr_pnt_qty,bskt_offr_trgr_ct,co_id,a.pos_trans_id
+from RLDMPROD_V.CNSLD_LYLTY_BSKT_offr_sum a
+inner join (select * from pco_cust_all_20 where cons_wallt_id in (select distinct cons_wallt_id from household_18 where hse_hld_wallt_id in (select distinct ee_wallt_id from cont_wk_20))) b ---CHANGE***
+on a.ee_cons_wallt_id = b.cons_wallT_id
+inner join dleci_sa.sy_initial_offer c
+on a.ee_cmpgn_id = c.campaign_id
+and trans_dt between '2022-05-12' and '2022-06-01'--cont
+and a.ee_cmpgn_id in ('108436771','108437696','108439592','108738699') --cont
+--and a.ee_cmpgn_id in ('108135587','108135611')
+) with data primary index ( pos_trans_id) on commit preserve rows;
+select top 10 * from earned_offeR_cont
+select distinct campaign_name,txn, count(distinct ee_cons_Wallt_id)cust
+from (select campaign_name,ee_cons_wallT_id, count(distinct pos_trans_id)txn
+        from earned_offer_cont group by 1,2) a
+group by 1,2 order by 1,2
+
+• Esso Redemption
+-- START QUERY 
+create multiset volatile table promo_dt as(
+select distinct a.corp_yr_num,a.cal_dt,a.corp_wk_num,b.corp_wk_num as promo_wk
+from
+(select distinct corp_yr_num,cal_dt, (cal_dt + 5)promo_dt, corp_wk_num
+from cal_dt) a
+inner join cal_dt b
+on a.promo_dt = b.cal_dt
+)with data primary index ( cal_dt) on commit preserve rows;
+
+select * from promo_dt where promo_wk = 1 and corp_yr_num = 2022
+----esso cust
+drop table pco_cust_esso
+create multiset volatile table pco_cust_esso , no log, no fallback as 
+(    
+select j.pos_trans_id, max(k.cons_wallt_id) as cons_wallt_id
+from rldmprod_v.cnsld_lylty_bskt_sum j
+inner join rldmprod_v.cnsld_ee_lgcy_ident_wallt_xref k
+on j.ee_identity_id = k.ee_gbl_idnt_id
+where j.trans_dt between '2022-01-18' and '2022-04-18' --post
+--where ((j.trans_dt between '2021-03-30' and '2021-11-08') or (j.trans_dt between '2022-01-02' and '2022-01-17')) --pre
+and j.co_id in (4,5,6)
+and coalesce(j.ee_bskt_trans_id,'') not like '%RX%'
+group by 1
+) with data primary index(pos_trans_id, cons_wallt_id) on commit preserve rows; 
+
+
+----rest of  cust
+drop table pco_cust
+create multiset volatile table pco_cust , no log, no fallback as 
+(    
+select j.pos_trans_id, max(k.cons_wallt_id) as cons_wallt_id
+from rldmprod_v.cnsld_lylty_bskt_sum j
+inner join rldmprod_v.cnsld_ee_lgcy_ident_wallt_xref k
+on j.ee_identity_id = k.ee_gbl_idnt_id
+where j.trans_dt between '2022-01-18' and '2022-04-18' --post
+--where ((j.trans_dt between '2021-03-30' and '2021-11-08') or (j.trans_dt between '2022-01-02' and '2022-01-17')) --pre
+and coalesce(j.ee_bskt_trans_id,'') not like '%RX%'
+and cons_wallt_id not in (select distinct cons_Wallt_id from pco_cust_esso)
+group by 1
+) with data primary index(pos_trans_id, cons_wallt_id) on commit preserve rows; 
+
+select count(distinct cons_wallt_id) from pco_cust_esso
+
+
+--esso redeemer
+drop table esso_rdm
+create multiset volatile table esso_rdm as 
+(
+select distinct cons_Wallt_id,trans_dt
+from rldmprod_v.cnsld_lylty_bskt_sum a
+inner join pco_cust_esso b
+on a.pos_trans_id = b.pos_trans_id
+where trans_dt between  '2022-01-18' and '2022-04-18' --post
+--where ((trans_dt between '2021-03-30' and '2021-11-08') or (trans_dt between '2022-01-02' and '2022-01-17')) --pre
+and co_id in (4,5,6)
+and bskt_rdm_pnt_qty < 0 
+)with data primary index (cons_wallt_id) on commit preserve rows;
+
+--pco redeemer
+drop table pco_rdm
+create multiset volatile table pco_rdm as 
+(
+select distinct cons_Wallt_id,trans_dt
+from rldmprod_v.cnsld_lylty_bskt_sum a
+inner join pco_cust b
+on a.pos_trans_id = b.pos_trans_id
+where trans_dt between  '2022-01-18' and '2022-04-18' --post
+--where ((trans_dt between '2021-03-30' and '2021-11-08') or (trans_dt between '2022-01-02' and '2022-01-17')) --pre
+and bskt_rdm_pnt_qty < 0 
+)with data primary index (cons_wallt_id) on commit preserve rows;
+
+select count(distinct cons_wallt_id) from esso_rdm
+----esso rdm cust
+drop table esso_rdm_cust
+create multiset volatile table esso_rdm_cust, no log, no fallback as 
+(    
+select j.pos_trans_id, max(k.cons_wallt_id) as cons_wallt_id
+from rldmprod_v.cnsld_lylty_bskt_sum j
+inner join rldmprod_v.cnsld_ee_lgcy_ident_wallt_xref k
+on j.ee_identity_id = k.ee_gbl_idnt_id
+inner join esso_rdm c
+on k.cons_wallt_id = c.cons_wallT_id
+where j.trans_dt between '2021-03-30' and '2022-04-18'
+and coalesce(j.ee_bskt_trans_id,'') not like '%RX%'
+group by 1
+) with data primary index(pos_trans_id, cons_wallt_id) on commit preserve rows; 
+
+----esso didnt rdm cust 
+create multiset volatile table no_rdm as
+(select distinct cons_wallt_id from pco_cust_esso 
+where cons_wallT_id not in (select distinct cons_wallt_id from esso_rdm)
+) with data primary index ( cons_wallt_id) on commit preserve rows;
+
+----pco didnt rdm cust 
+create multiset volatile table no_rdm_pco as
+(select distinct cons_wallt_id from pco_cust
+where cons_wallT_id not in (select distinct cons_wallt_id from pco_rdm)
+) with data primary index ( cons_wallt_id) on commit preserve rows;
+
+create multiset volatile table no_rdm_cust, no log, no fallback as 
+(    
+select j.pos_trans_id, max(k.cons_wallt_id) as cons_wallt_id
+from rldmprod_v.cnsld_lylty_bskt_sum j
+inner join rldmprod_v.cnsld_ee_lgcy_ident_wallt_xref k
+on j.ee_identity_id = k.ee_gbl_idnt_id
+inner join no_rdm c
+on k.cons_wallt_id = c.cons_wallT_id
+where j.trans_dt between '2021-03-30' and '2022-04-18'
+and coalesce(j.ee_bskt_trans_id,'') not like '%RX%'
+group by 1
+) with data primary index(pos_trans_id, cons_wallt_id) on commit preserve rows; 
+
+select count(distinct cons_wallt_id) from esso_rdm_cust
+
+---redemption distribution
+select distinct case when c.site_div_cd = 'MK' and a.co_id = '1' then 'Market'
+					when c.site_div_cd = 'DS' and a.co_id = '1' then 'DS'
+					when a.co_id = 2 then 'SDM'
+					when a.co_id in (4,5,6) then 'Esso' else 'other' end as div, sum(bskt_rdm_pnt_qty)rdm_pnt
+from rldmprod_v.cnsld_lylty_bskt_sum a
+left join cnsld_site_hier c
+on a.str_site_num = c.str_site_num
+and a.co_id = c.co_id
+--where a.trans_dt between '2022-01-18' and '2022-04-18' --post
+where ((a.trans_dt between '2021-03-30' and '2021-11-08') or (a.trans_dt between '2022-01-02' and '2022-01-17')) --pre
+and bskt_rdm_pnt_qty < 0
+group by 1
+
+---LCL and SDM redeem
+select distinct case when c.site_div_cd = 'MK' and a.co_id = '1' then 'Market'
+					when c.site_div_cd = 'DS' and a.co_id = '1' then 'DS'
+					when a.co_id = 2 then 'SDM' 
+					when a.co_id in (4,5,6) then 'Esso' else 'other' end as div,corp_yr_num,
+	promo_wk,sum(bskt_earn_pnt_qty)earn, sum(bskt_rdm_pnt_qty)rdm_pnt,sum(tot_bskt_calc_sl_amt)sales,count(distinct a.pos_trans_id)txn,count(distinct cons_wallt_id)cust
+from rldmprod_v.cnsld_lylty_bskt_sum a
+--inner join esso_rdm_cust b ---CHANGE
+inner join no_rdm_cust b
+on a.pos_trans_id = b.pos_trans_id
+inner join promo_dt dt
+on a.trans_dt = dt.cal_dt
+left join cnsld_site_hier c
+on a.str_site_num = c.str_site_num
+and a.co_id = c.co_id
+--where a.trans_dt between '2022-01-18' and '2022-04-18' --post
+where a.trans_dt between '2021-03-30' and '2022-04-18' --all
+--where ((a.trans_dt between '2021-03-30' and '2021-11-08') or (a.trans_dt between '2022-01-02' and '2022-01-17')) --pre
+group by 1,2,3 order by 1,2,3
+
+
+
+--value segments
+create VOLATILE table lcl_loyal_sdm as 
+(select distinct 
+c.EE_Wallt_id,
+case when seg_val = 5 then 'Super High'
+	 when seg_val = 10 then 'High'
+	 when seg_val = 20 then 'Medium'
+	 when seg_val = 30 then 'Low'end as LCL_Loyal_Seg
+from RLDMPROD_V.HSE_HLD_WALLT_SEG_WKLY seg
+inner join RLDMPROD_V.EE_WALLET_CONSUMER_LATST c
+on seg.hse_hld_wallt_id = c.EE_PRNT_WALLT_ID
+where
+seg_nm = 'VALUE_SEG_SDM'
+and wk_end_dt = '2022-04-16'
+) 
+WITH DATA ON COMMIT PRESERVE ROWS;
+
+
+select distinct lcl_loyal_seg, count(distinct cons_wallt_id) cust
+from no_rdm a --esso_rdm
+left join lcl_loyal_mk b
+on a.cons_wallt_id = b.ee_wallt_id
+group by 1
+
+
+
+----balance
+select top 10 * from rldmprod_v.ee_account_points_snpsht
+
+
+select ee_wallt_id,snpsht_dt, pnt_curr_bal_pnt_qty
+from rldmprod_v.ee_account_points_snpsht
+where ee_wallt_id = '1143092340'
+and snpsht_dt between '2022-04-10' and '2022-04-18'
+and pnt_acct_st_cd = 'ACTIVE'
+
+select ee_wallt_id, avg(pnt_curr_bal_pnt_qty)
+from rldmprod_v.ee_account_points_snpsht
+where ee_wallt_id = '1143092340'
+and snpsht_dt between '2022-04-10' and '2022-04-18'
+and pnt_acct_st_cd = 'ACTIVE'
+group by 1
+
+
+select distinct case when balance <= 10000 then '<10K'
+					when balance >10000 and balance <=20000 then '10K-20K'
+					when balance >20000 and balance <=30000 then '20K-30K'
+					when balance >30000 and balance <=40000 then '30K-40K'
+					when balance >40000 and balance <=50000 then '40K-50K'
+					when balance >50000 and balance <=100000 then '50K-100K'
+					when balance >100000 and balance <=150000 then '100K-150K'
+					when balance >150000 and balance <=200000 then '150K-200K'
+					when balance >200000 and balance <=250000 then '200K-250K'
+					when balance >250000 then '250K +' else 'other' end as balance_group, count(distinct cons_wallt_id)cust
+from (
+select cons_wallt_id, avg(pnt_curr_bal_pnt_qty) balance 
+from rldmprod_v.ee_account_points_snpsht a
+inner join no_rdm b
+on a.ee_wallt_id = b.cons_wallt_id
+and snpsht_dt between '2022-01-18' and '2022-04-18'
+--and ((snpsht_dt between '2021-03-30' and '2021-11-08') or (snpsht_dt between '2022-01-02' and '2022-01-17'))
+and pnt_acct_st_cd = 'ACTIVE'
+group by 1) a group by 1
+
+----balance pco
+select top 10 * from rldmprod_v.ee_account_points_snpsht
+
+
+
+select distinct case when balance <= 10000 then '<10K'
+					when balance >10000 and balance <=20000 then '10K-20K'
+					when balance >20000 and balance <=30000 then '20K-30K'
+					when balance >30000 and balance <=40000 then '30K-40K'
+					when balance >40000 and balance <=50000 then '40K-50K'
+					when balance >50000 and balance <=100000 then '50K-100K'
+					when balance >100000 and balance <=150000 then '100K-150K'
+					when balance >150000 and balance <=200000 then '150K-200K'
+					when balance >200000 and balance <=250000 then '200K-250K'
+					when balance >250000 then '250K +' else 'other' end as balance_group, count(distinct cons_wallt_id)cust
+from (
+select cons_wallt_id, avg(pnt_curr_bal_pnt_qty) balance 
+from rldmprod_v.ee_account_points_snpsht a
+inner join pco_rdm b
+on a.ee_wallt_id = b.cons_wallt_id
+and snpsht_dt between '2022-01-18' and '2022-04-18'
+--and ((snpsht_dt between '2021-03-30' and '2021-11-08') or (snpsht_dt between '2022-01-02' and '2022-01-17'))
+and pnt_acct_st_cd = 'ACTIVE'
+group by 1) a group by 1  
+• Finding Weekly Active Users
+-- START QUERY
+WEEKLY_ACTIVE_USERS AS (
+  SELECT
+    DISTINCT B.PROMO_WK_NUM,
+    COUNT(DISTINCT b.consumer_wallet_id) AS cust_cnt
+  FROM (
+    SELECT CASE WHEN A.hse_hld_ind = 'N' THEN A.wallet_id
+      WHEN A.hse_hld_ind = 'Y' THEN B.wallet_id END AS consumer_wallet_id,
+      C.PROMO_WK_NUM
+    FROM `ds-bi-analytics-prod.DIH_CORE.ee_account_offer` AS A
+    LEFT JOIN `ds-bi-analytics-prod.DIH_WORK.ee_wallet_consumer_latst` AS B
+      ON A.wallet_id = b.relationships_child
+    INNER JOIN PROMO_WEEK AS C
+      ON A.business_effective_date BETWEEN C.ST_DT AND C.ED_DT
+    WHERE
+      A.account_type = 'ECOUPON'
+      AND A.account_client_type = 'OFFER'
+      AND A.account_state = 'LOADED'
+      AND A.account_status = 'ACTIVE'
+      AND A.business_effective_date BETWEEN (SELECT start FROM DATE_RANGE)
+        AND (SELECT fin FROM DATE_RANGE)
+      AND CAST(SUBSTR(a.date_start, 1, 10) AS DATE) BETWEEN (SELECT start FROM DATE_RANGE)
+        AND (SELECT fin FROM DATE_RANGE)
+    GROUP BY 1,2
+  ) b GROUP BY 1 )
+Related articles
+• Page: 
+APEX Vendor Offer Assignment Logic 
+• Page: 
+[Long-term][Active] Product Love Story Targeting Model 
+• Page: 
+Hero Program Health and QA 
+• Page: 
+Wallet Type, Status and State Definitions 
+• Page: 
+Loyalty Customer Insights: SQL Query collections 
+
+
